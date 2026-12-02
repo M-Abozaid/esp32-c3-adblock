@@ -98,6 +98,12 @@ String updateStatus = "never";
 Preferences prefs;
 DNSServer   dnsPortal;
 String      portalOpts;             // <option> list of scanned networks, built once at portal start
+static bool wifiWasConnected = false;
+static bool wifiDisconnectTracking = false;
+static uint32_t wifiDisconnectedSince = 0;
+static uint32_t lastWifiReconnect = 0;
+static const uint32_t WIFI_RECONNECT_INTERVAL_MS = 30000UL;
+static const uint32_t WIFI_RESTART_AFTER_MS = 180000UL;
 
 // blocking pause (Pi-hole-style "disable for a while")
 bool     blockingOn = true;
@@ -794,6 +800,7 @@ void setup() {
       Serial.println("[setup] BOOT held -> cleared saved WiFi"); } }
 
   if (!connectWiFi()) startConfigPortal();   // portal blocks + reboots on save; returns only when connected
+  wifiWasConnected = true;
   Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
   upstreamApply();                              // DHCP is up now (matters for "router" mode)
   Serial.printf("upstream DNS: %s (%s)\n", upstreamDns.toString().c_str(), upstreamSource);
@@ -856,6 +863,33 @@ void setup() {
 }
 
 void loop() {
+  const uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiWasConnected && wifiDisconnectTracking) {
+      Serial.printf("[wifi] reconnected: %s\n", WiFi.localIP().toString().c_str());
+      upstreamApply();  // DHCP DNS and gateway may have changed while disconnected.
+    }
+    wifiWasConnected = true;
+    wifiDisconnectTracking = false;
+  } else {
+    if (wifiWasConnected || !wifiDisconnectTracking) {
+      Serial.println("[wifi] disconnected; recovery started");
+      wifiWasConnected = false;
+      wifiDisconnectTracking = true;
+      wifiDisconnectedSince = now;
+      lastWifiReconnect = now;
+    } else {
+      if (now - lastWifiReconnect >= WIFI_RECONNECT_INTERVAL_MS) {
+        Serial.println("[wifi] retrying connection");
+        WiFi.reconnect();
+        lastWifiReconnect = now;
+      }
+      if (now - wifiDisconnectedSince >= WIFI_RESTART_AFTER_MS) {
+        Serial.println("[wifi] disconnected for 3 minutes; restarting");
+        ESP.restart();
+      }
+    }
+  }
   ArduinoOTA.handle();
   web.handleClient();
   bool busy = handleDns();
