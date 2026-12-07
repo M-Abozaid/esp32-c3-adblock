@@ -57,30 +57,6 @@
         "channels": [
           "bank-transfer"
         ]
-      },
-      {
-        "guid": "floss-fund-25k",
-        "status": "active",
-        "name": "Maintenance plus encrypted DNS and faster lookups",
-        "description": "Everything in the USD 10,000 plan, plus planned work, none of it done yet: encrypted upstream DNS (DNS-over-TLS and DNS-over-HTTPS, with certificate checks) so lookups leaving the device are not sent in clear text; and a faster lookup engine: a RAM Bloom filter in front of the flash table, a more compact on-flash format, a DNS answer cache, and published benchmarks.",
-        "amount": 25000,
-        "currency": "USD",
-        "frequency": "yearly",
-        "channels": [
-          "bank-transfer"
-        ]
-      },
-      {
-        "guid": "floss-fund-50k",
-        "status": "active",
-        "name": "Full road to a 1.0 release",
-        "description": "Everything in the USD 25,000 plan, plus the planned work for a 1.0 release, none of it done yet: signed firmware and blocklist updates with reproducible builds; a reworked web UI and blocklist management; query log and per-device rules; completing board support (finishing the ESP8266 build, more boards) and hosting the already-built browser installer; IPv6 and static IP; and beginner documentation.",
-        "amount": 50000,
-        "currency": "USD",
-        "frequency": "yearly",
-        "channels": [
-          "bank-transfer"
-        ]
       }
     ],
     "history": [
