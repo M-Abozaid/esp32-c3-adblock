@@ -1,0 +1,71 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Zed",
+    "email": "aapozaid@gmail.com",
+    "description": "I am the author and maintainer of esp32-c3-adblock and of AirUSB (an ESP32-S3 USB-over-Wi-Fi firmware), both open source and public on GitHub. I am based in Egypt and have had a GitHub account since 2016. Much of the firmware in these projects was written with AI coding assistance (Claude Code).",
+    "webpageUrl": {
+      "url": "https://github.com/M-Abozaid"
+    }
+  },
+  "projects": [
+    {
+      "guid": "esp32-c3-adblock",
+      "name": "esp32-c3-adblock",
+      "description": "Firmware that turns a two-dollar ESP32-C3 board (no PSRAM) into a network-wide DNS ad blocker, in the style of Pi-hole. Instead of keeping the blocklist in RAM, it stores domains as sorted 40-bit hashes in flash and binary-searches them: about 140,000 domains fit in under 1 MB of flash and a lookup takes roughly 10 ms including the Wi-Fi round trip. Static RAM use on the C3 build is 78 KB of 320 KB (the README's older 50 KB figure predates a RAM lookup cache). Includes a web dashboard with per-client counts, over-the-air updates of firmware and blocklist, captive-portal Wi-Fi setup, a weekly blocklist rebuild published by GitHub Actions, and builds for ESP32-C3, classic ESP32 and ESP8266. MIT licensed. Created June 2026; about 3,700 stars and 420 forks on GitHub; 9 merged pull requests from 8 outside contributors. Covered by Tom's Hardware, XDA, TechRadar and CNX Software.",
+      "webpageUrl": {
+        "url": "https://github.com/M-Abozaid/esp32-c3-adblock"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/M-Abozaid/esp32-c3-adblock"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "dns",
+        "ad-blocker",
+        "privacy",
+        "embedded",
+        "firmware",
+        "esp32",
+        "iot",
+        "networking"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "description": "Bank transfer to the maintainer, an individual in Egypt. Account details are given privately to the fund, not published here."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "floss-fund-year-one",
+        "status": "active",
+        "name": "Maintenance, review and hardening, year one",
+        "description": "One year of maintainer time for this project: reviewing and merging the open outside pull requests (17 open today), fixing reported Wi-Fi stability and setup problems, adding the planned DNS answer cache and non-blocking forwarding, validating certificates on the HTTPS blocklist download (currently unverified), hardening the dashboard and update path, and keeping the weekly blocklist build running. The money is for the maintainer's time and test hardware.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank-transfer"
+        ]
+      }
+    ],
+    "history": [
+      {
+        "year": 2026,
+        "currency": "USD",
+        "income": 0,
+        "description": "No income or funding received for this project so far."
+      }
+    ]
+  }
+}
