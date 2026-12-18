@@ -19,3 +19,8 @@ src/secrets.h
 *.bak
 
 __pycache__/
+
+# Research / thesis material: kept locally, not part of the firmware release
+report/
+results/
+docs/slides_tom_tat.pdf

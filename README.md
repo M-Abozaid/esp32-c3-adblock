@@ -1,6 +1,6 @@
 # esp32-c3-adblock
 
-[日本語 README](README_JP.md)
+[日本語 README](README_JP.md) · [Tiếng Việt + Bloom filter](README_VI.md)
 
 A **Pi-hole-style DNS ad-blocker** that runs on a **$2 ESP32-C3** — *no PSRAM required*.
 Also builds for the **ESP8266** (NodeMCU / D1 mini, 4 MB flash) — see [ESP8266 notes](#esp8266-notes).
@@ -13,6 +13,7 @@ fit in ~0.7 MB of flash and are matched in ~10 ms, using **~50 KB of RAM**.
 
 ```
 query in ──▶ extract domain ──▶ FNV-1a hash (+ parent suffixes)
+         ──▶ Bloom filter in RAM ── "definitely not listed" ──▶ forward (no flash read)
          ──▶ binary-search the flash hash table
               ├─ hit  ──▶ answer 0.0.0.0   (sinkholed)
               └─ miss ──▶ forward to upstream resolver, relay the reply
@@ -42,6 +43,26 @@ ESP32-S3 these hashes hold **~2.7M domains** vs ~466k for strings in 8 MB of
 PSRAM. Hashes in flash beat strings in PSRAM basically everywhere; the C3 just
 makes it undeniable.
 
+### Bloom filter pre-check (ESP32 / C3)
+
+Most lookups are for domains that are *not* on the list, and each of those used to cost a
+flash read. A 64 KiB Bloom filter on the heap now answers most of them from RAM. It is built
+on the device from `blocklist.bin` at boot and after every list update, so there is no extra
+file to ship.
+
+- **Exact results.** A "no" from the filter is always right; a "maybe" still goes to the
+  flash table, which decides. If the filter can't be built (short read, no heap) it is
+  disabled and every lookup goes to flash as before.
+- **Numbers** for the ~132k-domain default list: 2^19 bits, k = 3, ~15% false positives,
+  so ~85% of uncached lookups for clean domains skip flash. See
+  [README_VI.md](README_VI.md) for the full analysis.
+- **Config:** `-DBLOOM_BITS=<power of 2>` sets the size, `-DBLOOM_BITS=0` turns it off
+  (the ESP8266 build does, it has no RAM to spare). `/stats.json` reports
+  `"bloom": {"bits", "k", "neg", "flash", "fp"}`.
+- **Benchmarks:** the `c3_bench` / `c3_bench_nobloom` envs add cycle-counter histograms
+  (`/bench.json`, `/bench/run`, `/field.json`); drive them with `tools/bench_device.py`.
+  Don't use them as your daily firmware.
+
 ## Hardware
 
 - Any **ESP32-C3** board (tested on a C3 SuperMini), 4 MB flash, **no PSRAM needed**
@@ -67,8 +88,8 @@ What changes on the ESP8266 (the C3 and classic-ESP32 builds are untouched):
 
 | | ESP32-C3 | ESP8266 |
 |---|---|---|
-| Flash used | ~1.24 MB | ~0.50 MB of a 1,044,464-byte app slot |
-| Static RAM | 78 KB of 320 KB | 44 KB of 80 KB |
+| Flash used | ~1.28 MB | ~0.50 MB of a 1,044,464-byte app slot |
+| Static RAM | 78 KB of 320 KB (+64 KiB heap for the Bloom filter) | 45 KB of 80 KB (no Bloom filter) |
 | Flash index (`INDEX_ENTRIES`) | 4096 | 1024 |
 | Hash cache (`CACHE_SIZE`) | 256 | 64 |
 | Tracked clients / custom domains | 96 / 200 | 32 / 50 |
@@ -295,6 +316,7 @@ dig @<c3-ip> github.com        # -> real IP  (forwarded)
 - ✅ Captive-portal WiFi setup (no hardcoded creds)
 - ✅ Weekly blocklist release + validated updates (a bad download never replaces a working list)
 - ✅ Configurable upstream resolver
+- ✅ RAM Bloom filter in front of the flash table (most clean lookups skip flash)
 - ⬜ One-click browser web-installer (built in `docs/`, needs hosting again)
 - ⬜ DNS answer cache + non-blocking forwarding (#40, #47)
 - ⬜ Smaller on-flash format (#3/#21): 3-byte suffixes, ~40% more domains per MB
