@@ -1,5 +1,6 @@
 // C3 AdBlock — DNS sinkhole + web dashboard for the ESP32-C3 (no PSRAM).
-// Blocklist = sorted 40-bit FNV-1a hashes in flash, binary-searched.
+// Blocklist = sorted 40-bit FNV-1a hashes in flash, binary-searched, behind a RAM
+// Bloom filter that answers most "not blocked" lookups without touching flash.
 // Dashboard at http://c3adblock.local : per-client stats, system info,
 // ban clients, add custom block domains. All control state persisted to flash.
 
@@ -28,6 +29,8 @@
   #include "lwip/etharp.h"
   #include "lwip/netif.h"
 #endif
+#include "bloom.h"     // layer-1 Bloom filter in RAM
+#include "bench.h"     // -DBENCH timing instrumentation (no-op otherwise)
 #include "secrets.h"   // WIFI_SSID / WIFI_PASS — used only as a FALLBACK if no creds
                        // have been provisioned via the captive portal (copy secrets.example.h)
 
@@ -59,6 +62,8 @@ static const uint64_t HASH_MASK = (1ULL << (HASH_BYTES * 8)) - 1;
 #ifndef MAX_RANGE
 #define MAX_RANGE 256        // max hashes per index bucket (fine up to ~1M hashes; flash holds far fewer)
 #endif
+// Layer-1 Bloom filter config (BLOOM_BITS, BLOOM_MAX_K) lives in bloom.h.
+// A false positive only costs one flash lookup; layer 2 (the hash table) is exact.
 
 // ---- globals ----
 WiFiUDP dnsServer, upstreamCli;
@@ -73,6 +78,12 @@ static uint8_t cacheKey[CACHE_SIZE][HASH_BYTES];
 static uint8_t cacheRes[CACHE_SIZE];
 static uint8_t cacheValid[CACHE_SIZE];
 static uint8_t rangeBuf[MAX_RANGE * HASH_BYTES];
+
+// lookup counters for the dashboard / measurements
+uint32_t bloomNeg = 0;               // lookups answered "no" by the Bloom filter alone
+uint32_t flashLookups = 0;           // lookups that reached the flash hash table
+uint32_t bloomFalsePos = 0;          // ...of which the flash table said "not blocked"
+uint32_t bloomBuildMs = 0;           // time of the last buildBloom() pass
 
 #ifndef MAX_CLIENTS
 #define MAX_CLIENTS 96
@@ -125,14 +136,45 @@ static inline void packHash(uint64_t h, uint8_t* b) {
   for (int k = 0; k < HASH_BYTES; k++) { b[k] = (uint8_t)h; h >>= 8; }
 }
 
+// ---------- layer 1: Bloom filter (bloom.h / bloom.cpp) ----------
+// Keyed on the stored 40-bit hash, so it is built on the device from blocklist.bin
+// (no extra file): one sequential pass. Any short read leaves the filter disabled:
+// a hash missing from it would be a false negative (an ad let through).
+static void buildBloom() {
+  bloomDisable(); bloomBuildMs = 0;
+  if (!BLOOM_BITS || !numHashes) return;
+  if (!bloomBegin(numHashes)) { Serial.println("[bloom] alloc failed, disabled"); return; }
+  uint32_t t0 = millis(), added = 0;
+  blocklist.seek(0);
+  while (added < numHashes) {
+    uint32_t want = numHashes - added; if (want > MAX_RANGE) want = MAX_RANGE;
+    if ((uint32_t)blocklist.read(rangeBuf, want * HASH_BYTES) != want * HASH_BYTES) break;
+    for (uint32_t i = 0; i < want; i++) bloomAdd(unpackHash(rangeBuf + i * HASH_BYTES));
+    added += want;
+  }
+  if (added != numHashes) { bloomDisable(); Serial.printf("[bloom] short read (%u/%u), disabled\n", added, numHashes); return; }
+  bloomBuildMs = millis() - t0;
+  Serial.printf("[bloom] %u bits, k=%u, %u domains, built in %u ms\n",
+                (unsigned)BLOOM_BITS, (unsigned)bloomK(), numHashes, (unsigned)bloomBuildMs);
+}
+
+#ifdef BENCH
+static void fieldShadowClear();
+#endif
 static void buildFlashIndex() {
+  bloomDisable();
+  bloomNeg = flashLookups = bloomFalsePos = 0;
+  for (int i = 0; i < CACHE_SIZE; i++) cacheValid[i] = 0;
+#ifdef BENCH
+  fieldShadowClear();
+#endif
   if (!blocklist || numHashes == 0) return;
   for (int i = 0; i < INDEX_ENTRIES; i++) {
     uint32_t pos = (uint32_t)((uint64_t)i * (numHashes - 1) / (INDEX_ENTRIES - 1));
     blocklist.seek((uint32_t)pos * HASH_BYTES);
     blocklist.read(blIndex[i], HASH_BYTES);
   }
-  for (int i = 0; i < CACHE_SIZE; i++) cacheValid[i] = 0;
+  buildBloom();
 }
 
 static bool inFlash(uint64_t h) {
@@ -174,34 +216,123 @@ static bool inFlash(uint64_t h) {
 
 static bool inCustom(uint64_t h) { for (int i = 0; i < numCustom; i++) if (customHash[i] == h) return true; return false; }
 
-// Only flash results are cached: the flash list only changes via reopenBlocklist(), which
-// rebuilds the index and clears the cache. Custom domains change at runtime, so they're
-// checked uncached (a short linear scan) to avoid serving stale answers.
-static bool isBlockedHash(uint64_t h) {
-  if (inCustom(h)) return true;
+// Lookup order: custom list -> cache -> Bloom filter (layer 1, RAM) -> hash table
+// (layer 2, flash). Only flash results are cached, so the cache holds just the hashes the
+// Bloom filter could not rule out. The flash list only changes via reopenBlocklist(),
+// which rebuilds the index + Bloom filter and clears the cache. Custom domains change at
+// runtime, so they're checked uncached (a short linear scan) to avoid stale answers.
+enum LookupPath : uint8_t { LP_CUSTOM, LP_CACHE_BLOCK, LP_CACHE_PASS, LP_BLOOM_NEG, LP_FLASH_HIT, LP_FLASH_MISS, LP_COUNT };
+static inline bool pathBlocks(LookupPath p) { return p == LP_CUSTOM || p == LP_CACHE_BLOCK || p == LP_FLASH_HIT; }
+
+// Layers 1 + 2 only (no custom list, no cache): what the Bloom filter changes.
+static LookupPath lookupLayers(uint64_t h) {
+  if (!bloomMayContain(h)) return LP_BLOOM_NEG;
+  return inFlash(h) ? LP_FLASH_HIT : LP_FLASH_MISS;
+}
+
+#ifdef BENCH
+static const char* const LP_NAME[LP_COUNT] = { "custom", "cache_block", "cache_pass", "bloom_neg", "flash_hit", "flash_miss" };
+static BenchHist benchPath[LP_COUNT];   // per isBlockedHash() call, by the path it took
+static BenchHist benchQuery;            // per isBlocked() call (all suffixes of one name)
+static BenchHist benchDnsBlocked;       // per DNS query answered locally: read -> reply sent
+static BenchHist benchDnsAllowed;       // per DNS query forwarded: includes the upstream wait
+static void benchResetAll() {
+  for (auto& h : benchPath) h.reset();
+  benchQuery.reset(); benchDnsBlocked.reset(); benchDnsAllowed.reset();
+}
+
+// ---------- field study: hourly rollups of live traffic (GET /field.json) ----------
+// One row per uptime hour, kept in a RAM ring (FIELD_HOURS rows), so the host only has to
+// pull once a day. No domain names, client IPs or MACs are stored: counts and times only.
+// shadow*: a copy of the decision cache as the no-Bloom build would fill it (that build
+// caches every flash result, clean names included). fieldHour.shadowFlash is therefore the
+// number of flash reads the no-Bloom firmware would have made on the same live traffic.
+struct FieldHour {
+  uint32_t startS, nDomains;
+  uint32_t qBlocked, qAllowed, upFail;
+  uint32_t path[LP_COUNT];
+  uint32_t shadowFlash;
+  uint64_t lookupCyc, blockedCyc, allowedCyc;
+  uint32_t minHeap;
+  uint16_t peakQpm;
+  uint8_t  k, pad;
+};
+static const int FIELD_HOURS = 72;
+static FieldHour fieldRing[FIELD_HOURS];
+static uint32_t fieldRows = 0, fieldHourIdx = 0, fieldMinute = 0, fieldMinuteQ = 0;
+static uint8_t  shadowKey[CACHE_SIZE][HASH_BYTES];
+static uint8_t  shadowValid[CACHE_SIZE];
+static inline FieldHour& fieldCur() { return fieldRing[(fieldRows - 1) % FIELD_HOURS]; }
+static void fieldTick() {
+  uint32_t s = millis() / 1000, hour = s / 3600;
+  if (fieldRows == 0 || hour != fieldHourIdx) {
+    fieldHourIdx = hour; fieldRows++;
+    FieldHour& f = fieldCur();
+    memset(&f, 0, sizeof(f));
+    f.startS = hour * 3600; f.nDomains = numHashes; f.k = bloomK(); f.minHeap = ESP.getFreeHeap();
+  }
+  uint32_t m = s / 60;
+  if (m != fieldMinute) { fieldMinute = m; fieldMinuteQ = 0; }
+}
+static void fieldShadow(uint64_t h) {
+  uint32_t slot = h & (CACHE_SIZE - 1);
+  uint8_t want[HASH_BYTES]; packHash(h, want);
+  if (shadowValid[slot] && memcmp(shadowKey[slot], want, HASH_BYTES) == 0) return;
+  shadowValid[slot] = 1; memcpy(shadowKey[slot], want, HASH_BYTES);
+  fieldCur().shadowFlash++;
+}
+static void fieldShadowClear() { for (int i = 0; i < CACHE_SIZE; i++) shadowValid[i] = 0; }
+#endif
+
+static LookupPath classifyHash(uint64_t h) {
+  if (inCustom(h)) return LP_CUSTOM;
   uint32_t slot = h & (CACHE_SIZE - 1);
   if (cacheValid[slot]) {
     uint8_t want[HASH_BYTES]; packHash(h, want);
     bool same = true;
     for (int k = 0; k < HASH_BYTES; k++) if (cacheKey[slot][k] != want[k]) { same = false; break; }
-    if (same) return cacheRes[slot] != 0;
+    if (same) return cacheRes[slot] ? LP_CACHE_BLOCK : LP_CACHE_PASS;
   }
-  bool res = inFlash(h);
-  cacheValid[slot] = 1;
-  cacheRes[slot] = res ? 1 : 0;
-  packHash(h, cacheKey[slot]);
-  return res;
+  LookupPath p = lookupLayers(h);
+  if (p != LP_BLOOM_NEG) {
+    cacheValid[slot] = 1;
+    cacheRes[slot] = p == LP_FLASH_HIT;
+    packHash(h, cacheKey[slot]);
+  }
+  return p;
+}
+
+static bool isBlockedHash(uint64_t h) {
+  BENCH_T0(t0);
+  LookupPath p = classifyHash(h);
+  if (p == LP_BLOOM_NEG) bloomNeg++;
+  else if (p == LP_FLASH_HIT || p == LP_FLASH_MISS) {
+    flashLookups++;
+    if (p == LP_FLASH_MISS && bloomK()) bloomFalsePos++;
+  }
+  BENCH_ADD(benchPath[p], t0);
+#ifdef BENCH
+  fieldCur().path[p]++;
+  if (p != LP_CUSTOM) fieldShadow(h);
+#endif
+  return pathBlocks(p);
 }
 
 static bool isBlocked(const char* domain) {
+  BENCH_T0(t0);
+  bool res = false;
   const char* p = domain;
   while (p && *p) {
     uint64_t h = fnv40(p, strlen(p));
-    if (isBlockedHash(h)) return true;
+    if (isBlockedHash(h)) { res = true; break; }
     const char* dot = strchr(p, '.'); if (!dot) break;
     const char* next = dot + 1; if (!strchr(next, '.')) break; p = next;
   }
-  return false;
+  BENCH_ADD(benchQuery, t0);
+#ifdef BENCH
+  fieldCur().lookupCyc += ESP.getCycleCount() - t0;
+#endif
+  return res;
 }
 
 // ---------- persistence ----------
@@ -364,6 +495,10 @@ static bool handleDns() {
     did = true;
     IPAddress cip = dnsServer.remoteIP(); uint16_t cport = dnsServer.remotePort();
     int qlen = dnsServer.read(buf, sizeof(buf)); if (qlen < 13) continue;
+    BENCH_T0(tq);
+#ifdef BENCH
+    fieldTick();
+#endif
     char domain[256]; uint16_t qtype = 0; int qend = qlen;
     size_t dl = parseQuery(buf, qlen, domain, &qtype, &qend);
     Dev* c = getClient((uint32_t)cip);
@@ -373,6 +508,17 @@ static bool handleDns() {
     if (blocked) { rlen = buildBlocked(qend, qtype); totalBlocked++; if (c) c->blocked++; }
     else         { rlen = forwardUpstream(qlen, qend);     totalAllowed++; if (c) c->allowed++; }
     if (rlen > 0) { dnsServer.beginPacket(cip, cport); dnsServer.write(buf, rlen); dnsServer.endPacket(); }
+#ifdef BENCH
+    if (blocked) BENCH_ADD(benchDnsBlocked, tq); else BENCH_ADD(benchDnsAllowed, tq);
+    {
+      uint32_t cyc = ESP.getCycleCount() - tq;
+      FieldHour& f = fieldCur();
+      if (blocked) { f.qBlocked++; f.blockedCyc += cyc; }
+      else         { f.qAllowed++; f.allowedCyc += cyc; if (rlen <= 0) f.upFail++; }
+      if (++fieldMinuteQ > f.peakQpm) f.peakQpm = fieldMinuteQ > 0xFFFF ? 0xFFFF : fieldMinuteQ;
+      uint32_t heap = ESP.getFreeHeap(); if (heap < f.minHeap) f.minHeap = heap;
+    }
+#endif
   }
   return did;
 }
@@ -405,10 +551,12 @@ static String htmlEscape(const String& s) {
 
 static void handleStats() {
   uint32_t up = millis() / 1000;
-  char ut[24]; snprintf(ut, sizeof(ut), "%lud %luh %lum", up/86400, (up%86400)/3600, (up%3600)/60);
+  char ut[24]; snprintf(ut, sizeof(ut), "%lud %luh %lum", (unsigned long)(up/86400), (unsigned long)((up%86400)/3600), (unsigned long)((up%3600)/60));
   String j = "{\"ip\":\"" + WiFi.localIP().toString() + "\",\"blocked\":" + totalBlocked + ",\"allowed\":" + totalAllowed +
              ",\"domains\":" + numHashes + ",\"rssi\":" + WiFi.RSSI() + ",\"temp\":" + String(temperatureRead(), 1) +
              ",\"heap\":" + ESP.getFreeHeap() + ",\"uptime\":\"" + ut + "\"" +
+             ",\"bloom\":{\"bits\":" + (uint32_t)BLOOM_BITS + ",\"k\":" + (uint32_t)bloomK() + ",\"neg\":" + bloomNeg +
+             ",\"flash\":" + flashLookups + ",\"fp\":" + bloomFalsePos + "}" +
              ",\"dns\":\"" + upstreamDns.toString() + "\",\"dnsSource\":\"" + upstreamSource + "\"" +
              ",\"upurl\":\"" + jesc(updateUrl) + "\",\"upiv\":" + updateIntervalH + ",\"upstat\":\"" + jesc(updateStatus) + "\"" +
              ",\"blocking\":" + (blockingOn ? "true" : "false") +
@@ -448,6 +596,153 @@ static void handleBan() {
   IPAddress ip; if (ip.fromString(web.arg("ip"))) { Dev* c = getClient((uint32_t)ip); if (c) { c->banned = !c->banned; saveBanned(); } }
   web.send(200, "text/plain", "ok");
 }
+
+#ifdef BENCH
+// ---------- benchmark endpoints (-DBENCH builds only) ----------
+static uint32_t maxBlock() {
+#if defined(ESP8266)
+  return ESP.getMaxFreeBlockSize();
+#else
+  return ESP.getMaxAllocHeap();
+#endif
+}
+static String benchCfgJson() {
+  return String("{\"bloom_bits\":") + (uint32_t)BLOOM_BITS + ",\"bloom_k\":" + (uint32_t)bloomK() +
+         ",\"bloom_build_ms\":" + bloomBuildMs + ",\"n_domains\":" + numHashes +
+         ",\"cache_size\":" + (uint32_t)CACHE_SIZE + ",\"index_entries\":" + (uint32_t)INDEX_ENTRIES +
+         ",\"max_range\":" + (uint32_t)MAX_RANGE + ",\"cpu_mhz\":" + (uint32_t)ESP.getCpuFreqMHz() +
+         ",\"free_heap\":" + (uint32_t)ESP.getFreeHeap() + ",\"max_block\":" + maxBlock() +
+         ",\"uptime_ms\":" + millis() + "}";
+}
+// GET /bench.json[?raw=1] : live-traffic histograms since the last /bench/reset
+static void handleBenchJson() {
+  bool raw = web.hasArg("raw");
+  String s = "{\"cfg\":" + benchCfgJson() +
+             ",\"counters\":{\"bloom_neg\":" + bloomNeg + ",\"flash\":" + flashLookups + ",\"fp\":" + bloomFalsePos +
+             ",\"blocked\":" + totalBlocked + ",\"allowed\":" + totalAllowed + "},\"series\":{";
+  for (int i = 0; i < LP_COUNT; i++) s += String("\"") + LP_NAME[i] + "\":" + benchHistJson(benchPath[i], raw) + ",";
+  s += "\"query\":" + benchHistJson(benchQuery, raw) + ",\"dns_blocked\":" + benchHistJson(benchDnsBlocked, raw) +
+       ",\"dns_allowed\":" + benchHistJson(benchDnsAllowed, raw) + "}}";
+  web.send(200, "application/json", s);
+}
+// GET /bench/reset : clear histograms + lookup counters + the cache (cold start)
+static void handleBenchReset() {
+  if (!requireAuth()) return;
+  benchResetAll();
+  bloomNeg = flashLookups = bloomFalsePos = 0;
+  for (int i = 0; i < CACHE_SIZE; i++) cacheValid[i] = 0;
+  fieldShadowClear();
+  web.send(200, "text/plain", "ok");
+}
+// GET /field.json : hourly rollups (oldest first). Read-only, no names/IPs/MACs.
+// Each row: [start_s, n_domains, k, q_blocked, q_allowed, up_fail,
+//            custom, cache_block, cache_pass, bloom_neg, flash_hit, flash_miss,
+//            shadow_flash, lookup_cyc, blocked_cyc, allowed_cyc, min_heap, peak_qpm]
+static void handleFieldJson() {
+  fieldTick();
+  uint32_t have = fieldRows < (uint32_t)FIELD_HOURS ? fieldRows : FIELD_HOURS;
+  String s; s.reserve(160 + have * 150);
+  s = "{\"cfg\":" + benchCfgJson() +
+      ",\"reset_reason\":" + (int)esp_reset_reason() +
+      ",\"now_s\":" + (millis() / 1000) + ",\"rows_total\":" + fieldRows + ",\"hours\":[";
+  for (uint32_t i = 0; i < have; i++) {
+    const FieldHour& f = fieldRing[(fieldRows - have + i) % FIELD_HOURS];
+    if (i) s += ",";
+    s += "[" + String(f.startS) + "," + f.nDomains + "," + f.k + "," + f.qBlocked + "," + f.qAllowed + "," + f.upFail;
+    for (int p = 0; p < LP_COUNT; p++) s += "," + String(f.path[p]);
+    s += "," + String(f.shadowFlash) + "," + String((double)f.lookupCyc, 0) + "," + String((double)f.blockedCyc, 0) +
+         "," + String((double)f.allowedCyc, 0) + "," + f.minHeap + "," + f.peakQpm + "]";
+  }
+  s += "]}";
+  web.send(200, "application/json", s);
+}
+// GET /bench/run?mode=neg|pos&n=20000&seed=1[&raw=1]
+// Synthetic lookups straight through layers 1+2 (lookupLayers: no custom list, no cache),
+// no network in the loop. neg = random 40-bit hashes (in the list with probability
+// n_domains/2^40, i.e. never in practice); pos = hashes sampled from blocklist.bin.
+// Leaves the live counters, cache and histograms untouched. DNS is not served meanwhile.
+static uint64_t xorshift64(uint64_t& s) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+// mode=allpos: every hash stored in blocklist.bin must pass the Bloom filter (else it is a
+// false negative: an ad let through) and must be found by the flash index (inFlash).
+// Reads the file sequentially into its own buffer: inFlash() reuses rangeBuf.
+static void benchAllPos() {
+  static uint8_t chunk[MAX_RANGE * HASH_BYTES];
+  uint32_t bloomFn = 0, flashFn = 0, done = 0, t0 = millis(), lastYield = t0, pos = 0;
+  while (done < numHashes) {
+    uint32_t want = numHashes - done; if (want > MAX_RANGE) want = MAX_RANGE;
+    blocklist.seek(pos);
+    if ((uint32_t)blocklist.read(chunk, want * HASH_BYTES) != want * HASH_BYTES) break;
+    pos += want * HASH_BYTES;
+    for (uint32_t i = 0; i < want; i++) {
+      uint64_t h = unpackHash(chunk + i * HASH_BYTES);
+      if (!bloomMayContain(h)) bloomFn++;
+      if (!inFlash(h)) flashFn++;
+      if (millis() - lastYield > 20) { delay(1); lastYield = millis(); }
+    }
+    done += want;
+  }
+  web.send(200, "application/json", "{\"cfg\":" + benchCfgJson() + ",\"mode\":\"allpos\",\"n\":" + done +
+           ",\"expected\":" + numHashes + ",\"bloom_fn\":" + bloomFn + ",\"flash_fn\":" + flashFn +
+           ",\"wall_ms\":" + (millis() - t0) + "}");
+}
+static void handleBenchRun() {
+  if (!requireAuth()) return;
+  if (!numHashes) { web.send(409, "text/plain", "no blocklist loaded"); return; }
+  String mode = web.hasArg("mode") ? web.arg("mode") : "neg";
+  if (mode == "allpos") { benchAllPos(); return; }
+  bool pos = mode == "pos";
+  if (!pos && mode != "neg") { web.send(400, "text/plain", "mode must be neg, pos or allpos"); return; }
+  long n = web.hasArg("n") ? web.arg("n").toInt() : 20000;
+  if (n < 1) n = 1;
+  if (n > 200000) n = 200000;
+  uint64_t seed = web.hasArg("seed") ? (uint64_t)web.arg("seed").toInt() : 1;
+  uint64_t rng = seed * 0x9e3779b97f4a7c15ULL + 1;
+
+  // Positives are sampled up front, so the file reads that pick them are not timed and
+  // consecutive timed lookups land in unrelated parts of the file (no read-cache help).
+  static const int NSAMP = 512;
+  uint64_t* samp = nullptr;
+  BenchHist* hist = (BenchHist*)malloc(sizeof(BenchHist) * LP_COUNT);
+  if (pos) samp = (uint64_t*)malloc(sizeof(uint64_t) * NSAMP);
+  if (!hist || (pos && !samp)) { free(hist); free(samp); web.send(500, "text/plain", "out of memory"); return; }
+  for (int i = 0; i < LP_COUNT; i++) hist[i].reset();
+  if (pos) {
+    for (int i = 0; i < NSAMP; i++) {
+      uint8_t b[HASH_BYTES];
+      blocklist.seek((uint32_t)(xorshift64(rng) % numHashes) * HASH_BYTES);
+      blocklist.read(b, HASH_BYTES);
+      samp[i] = unpackHash(b);
+    }
+  }
+  uint32_t cnt[LP_COUNT] = {0};
+  uint32_t t0 = millis(), lastYield = t0;
+  for (long i = 0; i < n; i++) {
+    uint64_t h = pos ? samp[i % NSAMP] : (xorshift64(rng) & HASH_MASK);
+    BENCH_T0(c0);
+    LookupPath p = lookupLayers(h);
+    BENCH_ADD(hist[p], c0);
+    cnt[p]++;
+    if (millis() - lastYield > 20) { delay(1); lastYield = millis(); }   // feed the task WDT, untimed
+  }
+  uint32_t wallMs = millis() - t0;
+  bool raw = web.hasArg("raw");
+  uint32_t fp = bloomK() ? cnt[LP_FLASH_MISS] : 0;
+  String s = "{\"cfg\":" + benchCfgJson() + ",\"mode\":\"" + mode + "\",\"n\":" + n +
+             ",\"seed\":" + (uint32_t)seed + ",\"wall_ms\":" + wallMs +
+             ",\"counters\":{\"bloom_neg\":" + cnt[LP_BLOOM_NEG] + ",\"flash\":" + (cnt[LP_FLASH_HIT] + cnt[LP_FLASH_MISS]) +
+             ",\"fp\":" + fp + ",\"blocked\":" + cnt[LP_FLASH_HIT] + "},\"series\":{";
+  bool first = true;
+  for (int i = 0; i < LP_COUNT; i++) {
+    if (!hist[i].n) continue;
+    if (!first) s += ",";
+    s += String("\"") + LP_NAME[i] + "\":" + benchHistJson(hist[i], raw);
+    first = false;
+  }
+  s += "}}";
+  free(hist); free(samp);
+  web.send(200, "application/json", s);
+}
+#endif
 
 // ---------- blocklist swap (shared by upload + remote fetch) ----------
 // A new list is written to /blocklist.new and only replaces the live list after it
@@ -812,6 +1107,14 @@ void setup() {
 #endif  // needed for requireAuth()'s CSRF check
   web.on("/", []() { web.send_P(200, "text/html", PAGE); });
   web.on("/stats.json", handleStats);
+#ifdef BENCH
+  web.on("/bench.json", handleBenchJson);
+  web.on("/bench/reset", handleBenchReset);
+  web.on("/bench/run", handleBenchRun);
+  web.on("/field.json", handleFieldJson);
+  benchResetAll();
+  Serial.println("[bench] BENCH build: /bench.json /bench/reset /bench/run");
+#endif
   web.on("/ban", handleBan);
   web.on("/addblock", []() { if (!requireAuth()) return; addCustom(web.arg("d")); web.send(200, "text/plain", "ok"); });
   web.on("/unblock", []() { if (!requireAuth()) return; removeCustom(web.arg("d")); web.send(200, "text/plain", "ok"); });
@@ -859,6 +1162,9 @@ void loop() {
   ArduinoOTA.handle();
   web.handleClient();
   bool busy = handleDns();
+#ifdef BENCH
+  fieldTick();   // opens a row for every hour, idle ones included
+#endif
   if (!blockingOn && resumeAt && (int32_t)(millis() - resumeAt) >= 0) { blockingOn = true; resumeAt = 0; }
   if (updateUrl.length()) {               // periodic remote blocklist auto-update
     uint32_t now = millis();
