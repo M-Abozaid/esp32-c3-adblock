@@ -160,7 +160,20 @@ these formats:
 - **AdGuard / Adblock basic rules** — `||ads.example.com^` blocks, `@@||ok.example.com^`
   removes a domain (e.g. to mirror an AdGuard Home allowlist)
 
-A blocked domain also blocks its subdomains. Rules a DNS hash list can't express (regex,
+Add `--malware` to also block live phishing and malware domains, on top of the default set
+or your own sources:
+
+```bash
+python3 tools/build_blocklist.py --malware data/blocklist.bin
+```
+
+It loads the [NetAPI list of compromised domains](https://netapi.com/compromised-urls/)
+(live domains only, rebuilt every day, no key, CC BY 4.0). Together with the defaults that is
+about 230k entries, which fits the 4 MB dual-OTA layout but not the ESP8266 filesystem.
+Phishing domains change quickly, so rebuild this one often.
+
+A blocked domain also blocks its subdomains, so entries whose parent is listed too are left
+out of the blob. Rules a DNS hash list can't express (regex,
 wildcards, `$` modifiers, cosmetic `##` rules) are skipped and counted. An `@@` rule only
 un-blocks that exact entry — it can't carve a subdomain out of a blocked parent. If a source
 can't be downloaded the build stops instead of silently producing a smaller list

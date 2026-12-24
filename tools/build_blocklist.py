@@ -6,10 +6,11 @@ device, so no PSRAM is needed.
 HASH_BYTES MUST match the firmware (src/main.cpp). 5 bytes (40-bit) keeps
 ~0 collisions up to ~500k domains while fitting half a million in <3 MB.
 
-Usage: build_blocklist.py [out.bin] [src ...]
+Usage: build_blocklist.py [--malware] [out.bin] [src ...]
   src = local file or URL. With none given, downloads a balanced daily-driver set
   (StevenBlack base + Hagezi Light) ~= 100k entries: blocks ads/trackers/malware
   but leaves WhatsApp/Instagram/social/messaging working.
+  --malware adds a list of live phishing and malware domains to whatever is built.
 
   For the aggressive "test the limits" build (~500k, also blocks social/messaging):
     build_blocklist.py blocklist.bin \\
@@ -35,6 +36,12 @@ DEFAULT_SOURCES = [
     'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt',  # Hagezi Light (wildcard = domain + subdomains)
 ]
 
+# --malware: live phishing and malware domains, rebuilt every day (CC BY 4.0).
+# With the defaults ~230k entries / 1.1 MB: fits the dual-OTA layout, too big for the ESP8266.
+MALWARE_SOURCES = [
+    'https://netapi.com/api2/netapi-compromised-domains-short.txt',
+]
+
 # ||domain^  or  @@||domain^  optionally followed by $modifiers
 ADG = re.compile(r'^(@@)?\|\|([a-z0-9._-]+)\^?(\$.*)?$', re.I)
 
@@ -50,6 +57,18 @@ def norm(d: str) -> str:
     d = d.strip().lower().lstrip('*').lstrip('.').rstrip('.')
     return d[4:] if d.startswith('www.') else d
 
+def drop_covered(domains: set) -> set:
+    """Drop entries whose parent is listed too: the firmware blocks every subdomain of a
+    listed domain anyway (isBlocked() in src/main.cpp), so they only cost flash."""
+    kept = set()
+    for d in domains:
+        parent = d.split('.', 1)[1]
+        while '.' in parent and parent not in domains:
+            parent = parent.split('.', 1)[1]
+        if '.' not in parent:
+            kept.add(d)
+    return kept
+
 def read_source(src: str) -> str:
     if os.path.exists(src):
         return open(src, errors='ignore').read()
@@ -58,10 +77,12 @@ def read_source(src: str) -> str:
 
 def main():
     global ALLOW_MISSING
-    args = [a for a in sys.argv[1:] if a != '--allow-missing']
+    args = [a for a in sys.argv[1:] if a not in ('--allow-missing', '--malware')]
     ALLOW_MISSING = '--allow-missing' in sys.argv[1:]
     out = args[0] if args else 'blocklist.bin'
     sources = args[1:] if len(args) > 1 else DEFAULT_SOURCES
+    if '--malware' in sys.argv[1:]:
+        sources = sources + MALWARE_SOURCES
 
     domains, allow = set(), set()
     skipped = 0
@@ -109,6 +130,9 @@ def main():
         print(f'allowlisted      : {before - len(domains):,} removed ({len(allow):,} @@ rules)', file=sys.stderr)
     if skipped:
         print(f'skipped rules    : {skipped:,} (adblock syntax that a DNS hash list cannot express)', file=sys.stderr)
+
+    listed, domains = len(domains), drop_covered(domains)
+    print(f'covered          : {listed - len(domains):,} dropped (subdomains of a listed domain)', file=sys.stderr)
 
     hashes = sorted(fnv(d.encode()) for d in domains)
     collisions = len(hashes) - len(set(hashes))

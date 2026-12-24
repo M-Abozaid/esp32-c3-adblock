@@ -3,7 +3,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+import build_blocklist
 from build_blocklist import HASH_BYTES, fnv
 
 
@@ -47,6 +49,42 @@ class BuildBlocklistTests(unittest.TestCase):
             expected = {fnv(domain.encode()) for domain in
                         ('ads.example.com', 'tracker.example.com', 'metrics.example.com')}
             self.assertEqual(hashes, expected)
+
+    def test_subdomains_of_a_listed_domain_are_dropped(self):
+        listed = {'example.com', 'ads.example.com', 'a.b.example.com', 'notexample.com',
+                  'x.example.org', 'y.x.example.org'}
+        self.assertEqual(build_blocklist.drop_covered(listed),
+                         {'example.com', 'notexample.com', 'x.example.org'})
+
+    def test_allow_rule_for_a_parent_keeps_its_listed_subdomains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            source = root / 'rules.txt'
+            output = root / 'blocklist.bin'
+            source.write_text('||example.com^\n||ads.example.com^\n@@||example.com^\n', encoding='utf-8')
+
+            subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name('build_blocklist.py')),
+                            str(output), str(source)], check=True, capture_output=True, text=True)
+
+            self.assertEqual(output.read_bytes(), fnv(b'ads.example.com').to_bytes(HASH_BYTES, 'little'))
+
+    def test_malware_flag_adds_its_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            ads, malware, output = root / 'ads.txt', root / 'malware.txt', root / 'blocklist.bin'
+            ads.write_text('ads.example.com\n', encoding='utf-8')
+            malware.write_text('phish.example.net\n', encoding='utf-8')
+
+            for flags, expected in (([], {'ads.example.com'}),
+                                    (['--malware'], {'ads.example.com', 'phish.example.net'})):
+                argv = ['build_blocklist.py', *flags, str(output), str(ads)]
+                with mock.patch.object(build_blocklist, 'MALWARE_SOURCES', [str(malware)]), \
+                        mock.patch.object(sys, 'argv', argv):
+                    build_blocklist.main()
+                data = output.read_bytes()
+                self.assertEqual({int.from_bytes(data[i:i + HASH_BYTES], 'little')
+                                  for i in range(0, len(data), HASH_BYTES)},
+                                 {fnv(domain.encode()) for domain in expected})
 
 
 if __name__ == '__main__':
